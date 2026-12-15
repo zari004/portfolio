@@ -5,25 +5,28 @@ Pipeline: Groq (matn) → Tekshiruvchi Agent → Telegram
 """
 import os, json, time, random, requests, base64
 from datetime import datetime, timezone, timedelta
+from html import unescape
+import re
+import unicodedata
 
 # ── ENV ───────────────────────────────────────────────────────────────────────
 BOT_TOKEN    = os.environ.get('TG_BOT_TOKEN', '')
 CHANNEL_ID   = os.environ.get('TG_CHANNEL_ID', '@deardsgn')
 LEONARDO_KEY = os.environ.get('LEONARDO_API_KEY', '')
 GROQ_KEY     = os.environ.get('GROQ_API_KEY', '')
+GROQ_MODEL   = os.environ.get('GROQ_MODEL', '').strip() or 'openai/gpt-oss-120b'
 GITHUB_TOKEN = os.environ.get('GITHUB_TOKEN', '')
 GITHUB_REPO  = os.environ.get('GITHUB_REPO', '')
 
 def check_env():
   """Muhit o'zgaruvchilarini tekshirish"""
   yoq = "YO'Q"
-  zaxira = "yo'q (zaxira shablon)"
   rasmsiz = "yo'q (rasmsiz post)"
   print('--- Muhit tekshiruvi ---')
   print('  TG_BOT_TOKEN:     ' + ('bor' if BOT_TOKEN else 'TOPILMADI'))
   print('  GITHUB_TOKEN:     ' + ('bor' if GITHUB_TOKEN else 'TOPILMADI'))
   print('  GITHUB_REPO:      ' + (GITHUB_REPO if GITHUB_REPO else 'TOPILMADI'))
-  print('  GROQ_API_KEY:     ' + ('bor' if GROQ_KEY else zaxira))
+  print('  GROQ_API_KEY:     ' + ('bor' if GROQ_KEY else "yo'q (post yuborilmaydi)"))
   print('  LEONARDO_API_KEY: ' + ('bor' if LEONARDO_KEY else rasmsiz))
   print('---')
   if not BOT_TOKEN:
@@ -229,82 +232,73 @@ JAVOB FORMATI (faqat JSON):
 Faqat JSON qaytaring."""
 
 
-def image_quality_check(image_prompt, rubric_key):
-  """Rasm promptini sifat bo'yicha tekshirish"""
+class PostSkipped(RuntimeError):
+  """Post requirements were not met; do not send or record it."""
+
+
+def groq_completion(messages, *, max_tokens, temperature, review=False):
   if not GROQ_KEY:
-    return {'passed': True}
+    raise PostSkipped("GROQ_API_KEY yo'q")
+
+  payload = {
+    'model': GROQ_MODEL,
+    'messages': messages,
+    'max_completion_tokens': max_tokens,
+    'temperature': temperature,
+  }
+  if GROQ_MODEL.startswith('openai/gpt-oss-'):
+    payload['reasoning_effort'] = 'low'
+  if review:
+    payload['response_format'] = {'type': 'json_object'}
 
   try:
-    r = requests.post(
+    response = requests.post(
       'https://api.groq.com/openai/v1/chat/completions',
-      headers={'Authorization': f'Bearer {GROQ_KEY}', 'Content-Type': 'application/json'},
-      json={
-        'model': 'llama-3.3-70b-versatile',
-        'messages': [
-          {'role': 'system', 'content': IMAGE_REVIEWER_PROMPT},
-          {'role': 'user', 'content': f'Rubrika: {rubric_key}\n\nRasm prompti:\n{image_prompt}'},
-        ],
-        'max_tokens': 200,
-        'temperature': 0.2,
-      },
-      timeout=20
+      headers={'Authorization': f'Bearer {GROQ_KEY}'},
+      json=payload,
+      timeout=30,
     )
-    if r.ok:
-      raw = r.json()['choices'][0]['message']['content'].strip()
-      if '{' in raw:
-        json_str = raw[raw.index('{'):raw.rindex('}')+1]
-        result = json.loads(json_str)
-        print('Rasm tekshiruv: ' + ('O\'tdi' if result.get('passed') else 'Qaytarildi'))
-        if not result.get('passed'):
-          print(f'  Xatolar: {result.get("errors", [])}')
-        return result
-    return {'passed': True}
-  except Exception as e:
-    print(f'Rasm tekshiruv xatosi: {e}')
-    return {'passed': True}
+    if not response.ok:
+      raise PostSkipped(f'Groq HTTP {response.status_code} ({GROQ_MODEL})')
+    choice = response.json()['choices'][0]
+    content = choice['message']['content']
+    if choice.get('finish_reason') != 'stop' or not isinstance(content, str) or not content.strip():
+      raise PostSkipped("Groq javobi bo'sh yoki tugallanmagan")
+    return content.strip()
+  except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
+    raise PostSkipped("Groq javobini olib bo'lmadi") from exc
+
+
+def review_content(system_prompt, user_prompt):
+  raw = groq_completion(
+    [{'role': 'system', 'content': system_prompt}, {'role': 'user', 'content': user_prompt}],
+    max_tokens=1024, temperature=0.2, review=True,
+  )
+  try:
+    result = json.loads(raw)
+  except ValueError as exc:
+    raise PostSkipped('Tekshiruv javobi JSON emas') from exc
+  if not isinstance(result, dict) or type(result.get('passed')) is not bool:
+    raise PostSkipped("Tekshiruv javobida aniq qaror yo'q")
+  errors = result.get('errors')
+  suggestion = result.get('suggestion')
+  return {
+    'passed': result['passed'],
+    'errors': [error for error in errors if isinstance(error, str)] if isinstance(errors, list) else [],
+    'suggestion': suggestion if isinstance(suggestion, str) else '',
+  }
+
+
+def image_quality_check(image_prompt, rubric_key):
+  return review_content(IMAGE_REVIEWER_PROMPT, f'Rubrika: {rubric_key}\n\nRasm prompti:\n{image_prompt}')
 
 
 def quality_check(post_text, rubric_key):
-  """Tekshiruvchi agent: postni sifat bo'yicha baholash"""
-  if not GROQ_KEY:
-    return {'passed': True}
-
-  try:
-    r = requests.post(
-      'https://api.groq.com/openai/v1/chat/completions',
-      headers={'Authorization': f'Bearer {GROQ_KEY}', 'Content-Type': 'application/json'},
-      json={
-        'model': 'llama-3.3-70b-versatile',
-        'messages': [
-          {'role': 'system', 'content': REVIEWER_PROMPT},
-          {'role': 'user', 'content': f'Rubrika: {rubric_key}\n\nPost matni:\n{post_text}'},
-        ],
-        'max_tokens': 200,
-        'temperature': 0.2,
-      },
-      timeout=20
-    )
-    if r.ok:
-      raw = r.json()['choices'][0]['message']['content'].strip()
-      # JSON ajratish
-      if '{' in raw:
-        json_str = raw[raw.index('{'):raw.rindex('}')+1]
-        result = json.loads(json_str)
-        print('Tekshiruv: ' + ('O\'tdi' if result.get('passed') else 'Qaytarildi'))
-        if not result.get('passed'):
-          print(f'  Xatolar: {result.get("errors", [])}')
-        return result
-    return {'passed': True}
-  except Exception as e:
-    print(f'Tekshiruv xatosi: {e}')
-    return {'passed': True}
+  return review_content(REVIEWER_PROMPT, f'Rubrika: {rubric_key}\n\nPost matni:\n{post_text}')
 
 
 def groq_generate(rubric_key, rubric, feedback=None):
   """Groq orqali post matni generatsiya qilish (manba linklari bilan)"""
-  if not GROQ_KEY:
-    return fallback_caption(rubric_key, rubric)
-
   styles = [
     "Shaxsiy tajriba yoki voqeadan boshlang",
     "Provokatsion savol bilan boshlang",
@@ -337,65 +331,18 @@ Hashtag yozmang. Faqat post matni:"""
   if feedback:
     user_prompt += f'\n\n⚠️ OLDINGI POST RAD ETILDI. Xatolar:\n{feedback}\nYuqoridagi xatolarni tuzatib QAYTADAN yozing:'
 
-  try:
-    r = requests.post(
-      'https://api.groq.com/openai/v1/chat/completions',
-      headers={'Authorization': f'Bearer {GROQ_KEY}', 'Content-Type': 'application/json'},
-      json={
-        'model': 'llama-3.3-70b-versatile',
-        'messages': [
-          {'role': 'system', 'content': SYSTEM_PROMPT},
-          {'role': 'user', 'content': user_prompt},
-        ],
-        'max_tokens': 400,
-        'temperature': 0.85 if not feedback else 0.7,
-      },
-      timeout=30
-    )
-    if r.ok:
-      text = r.json()['choices'][0]['message']['content'].strip()
-      print(f'Groq generated: {text[:80]}...')
-      return text
-    else:
-      print(f'Groq error: {r.text}')
-      return fallback_caption(rubric_key, rubric)
-  except Exception as e:
-    print(f'Groq exception: {e}')
-    return fallback_caption(rubric_key, rubric)
+  return groq_completion(
+    [{'role': 'system', 'content': SYSTEM_PROMPT}, {'role': 'user', 'content': user_prompt}],
+    max_tokens=2048, temperature=0.85 if not feedback else 0.7,
+  )
 
 
-def fallback_caption(rubric_key, rubric):
-  """Groq ishlamasa — zaxira shablonlar"""
-  templates = {
-    'trend': [
-      "📈 2025 yil dizayni qaysi yo'nalishda bormoqda?\n\nMinimalizm, bold tipografiya va AI generatsiya — bular bugungi asosiy trendlar. Lekin eng muhimi: maqsadsiz bezak emas, toza va aniq vizual.\n\nSen qaysi trendni ishlatasan?",
-      "📈 Har yili yangi trendlar keladi. Lekin yaxshi dizayn zamonsiz.\n\nHozirgi trendlarni bilish — yaxshi. Ularni ko'r-ko'rona kopiyalash — yo'q.\n\nQandaydir trendni ko'rib hayron qoldingizmi?",
-    ],
-    'tip': [
-      "💡 Eng ko'p qilingan xato: to'g'ri bo'shliq (whitespace) qoldirmaslik.\n\nBo'sh joy — bu zaiflik emas, bu nafas. Elementlar bir-biriga \"nafas olsin\" — shunda dizayn yengil ko'rinadi.\n\nBu maslahat siz uchun foydali bo'ldimi?",
-      "💡 Yangi dizayner bo'lsa — avval o'qing, keyin qiling.\n\nMen ham boshida hamma narsani bir vaqtda o'rganmoqchi bo'ldim. Natija — hech narsa chuqur o'rganilmadi.\n\nBitta narsani yaxshi o'rgan. Qolgani o'zi keladi.",
-    ],
-    'color': [
-      "🎨 Rang tanlash — eng qiyin ish emas, eng muhim ish.\n\nBrend rangi — bu shunchaki chiroyli emas. U hissiyot uyg'otadi, ishonch beradi, esda qoladi.\n\nSizning sevimli rang kombinatsiyangiz qaysi?",
-    ],
-    'typography': [
-      "✍️ 2 xil shrift yetarli. Ko'pincha.\n\nKo'pchilik 5-6 xil shrift aralashtirib, vizual tartibsizlik yaratadi. Minimalizm tipografiyada ham ishlaydi.\n\nSiz qaysi shriftlarni ko'p ishlatasiz?",
-    ],
-    'logo': [
-      "⚡ Yaxshi logo — oddiy. Juda oddiy.\n\nKo'p detal = tezda esdan chiqadi. Nike, Apple, Mercedes — barchasi geometrik soddalik.\n\nSizning eng yoqqan logo qaysi?",
-    ],
-    'inspiration': [
-      "✨ Ba'zan eng yaxshi g'oya — tashqaridan keladi.\n\nBehance, Dribbble, real hayot, arxitektura... Ilhom hamma joyda. Ko'rish kerak, xolos.\n\nBugun sizni nima ilhomlantirdi?",
-    ],
-    'tool': [
-      "🛠 Figma'ni biladigan dizayner — zamonaviy dizayner.\n\nLekin vosita faqat vosita. Figma bilmasang ham yaxshi dizayn qilsa bo'ladi. Bilsang — ancha tez va qulay.\n\nSiz qaysi dasturda ishlaysiz?",
-    ],
-    'mindset': [
-      "🧠 Dizayn — bu muammo yechish.\n\nChiroyli qilish — bu natija. Lekin bosh maqsad: foydalanuvchi uchun qulay va aniq bo'lsin.\n\nBugun qanday muammo yechdingiz?",
-    ],
-  }
-  options = templates.get(rubric_key, templates['tip'])
-  return random.choice(options)
+def caption_key(caption):
+  """Compare visible words, not HTML, links, case, punctuation or emoji."""
+  visible = re.sub(r'<[^>]+>', '', caption)
+  normalized = unicodedata.normalize('NFKC', unescape(visible)).casefold()
+  normalized = re.sub(r"[’‘ʼʻ`'​‌‍﻿]", '', normalized)
+  return ' '.join(re.findall(r'[^\W_]+', normalized))
 
 
 # ── LEONARDO ──────────────────────────────────────────────────────────────────
@@ -426,6 +373,9 @@ def generate_image(rubric_key, rubric):
       if 'NO TEXT' not in prompt:
         prompt += ', NO TEXT, NO WORDS, NO LETTERS'
 
+  else:
+    raise PostSkipped("Rasm prompti tekshiruvdan o'tmadi")
+
   print(f'Yakuniy rasm prompt: {prompt[:80]}...')
 
   h = {'Authorization': f'Bearer {LEONARDO_KEY}', 'Content-Type': 'application/json'}
@@ -439,7 +389,7 @@ def generate_image(rubric_key, rubric):
     'num_images': 1,
     'guidance_scale': 7,
     'presetStyle': 'CINEMATIC',
-  })
+  }, timeout=30)
 
   if not r.ok:
     # Fallback: Creative model
@@ -448,7 +398,7 @@ def generate_image(rubric_key, rubric):
       'modelId': 'b24e16ff-06e3-43eb-8d33-4416c2d75876',
       'width': 1024, 'height': 1024,
       'num_images': 1,
-    })
+    }, timeout=30)
 
   if not r.ok:
     raise Exception(f'Leonardo error: {r.text}')
@@ -457,7 +407,7 @@ def generate_image(rubric_key, rubric):
 
   for _ in range(40):
     time.sleep(5)
-    c = requests.get(f'https://cloud.leonardo.ai/api/rest/v1/generations/{gen_id}', headers=h)
+    c = requests.get(f'https://cloud.leonardo.ai/api/rest/v1/generations/{gen_id}', headers=h, timeout=30)
     g = c.json().get('generations_by_pk', {})
     if g.get('status') == 'COMPLETE':
       imgs = g.get('generated_images', [])
@@ -612,30 +562,28 @@ def post_one(rubric_key, rubric, slot_time, history):
 
   # ── 1-BOSQICH: Matn yaratish ──
   print(f'\n📝 [1/5] Matn yaratilmoqda...')
-  caption_text = None
+  seen = {
+    caption_key(entry['caption'])
+    for entry in history
+    if entry.get('status') == 'sent' and isinstance(entry.get('caption'), str)
+  }
   feedback = None
-  final_attempt = 1
 
   for attempt in range(MAX_QUALITY_RETRIES):
-    print(f'\n--- Matn urinish {attempt + 1}/{MAX_QUALITY_RETRIES} ---')
     caption_text = groq_generate(rubric_key, rubric, feedback=feedback)
+    key = caption_key(caption_text)
+    if not key or key in seen:
+      feedback = "Matn bo'sh yoki oldin yuborilgan. Yangi mavzu va misol bilan yozing."
+      print("Takroriy yoki bo'sh matn rad etildi")
+      continue
 
-    # ── 2-BOSQICH: Matn tekshiruvi ──
-    print(f'🔍 [2/5] Matn tekshiruvdan o\'tmoqda...')
     review = quality_check(caption_text, rubric_key)
-
-    if review.get('passed'):
-      print(f'✅ Matn tekshiruvdan o\'tdi (urinish {attempt + 1})')
-      final_attempt = attempt + 1
+    if review['passed']:
       break
-    else:
-      errors = review.get('errors', [])
-      suggestion = review.get('suggestion', '')
-      feedback = '\n'.join([f'- {e}' for e in errors])
-      if suggestion:
-        feedback += f'\nTaklif: {suggestion}'
-      print(f'🔄 Matn qayta yozishga yuborildi...')
-      final_attempt = attempt + 1
+
+    feedback = '\n'.join(review['errors'] + [review['suggestion']]).strip() or "Matn tekshiruvdan o'tmadi."
+  else:
+    raise PostSkipped("Yangi matn tekshiruvdan o'tmadi yoki takrorlandi")
 
   tags = HASHTAG_SETS.get(rubric_key, '') + ' ' + COMMON_TAGS
   caption = f'{caption_text}\n\n{tags}'
@@ -645,12 +593,10 @@ def post_one(rubric_key, rubric, slot_time, history):
   image_url = None
   if LEONARDO_KEY:
     print(f'\n🎨 [3/5] Rasm generatsiya qilinmoqda...')
-    try:
-      image_url = generate_image(rubric_key, rubric)
-      print(f'✅ [4/5] Rasm tayyor: {image_url[:60]}...')
-    except Exception as e:
-      print(f'⚠️ Rasm generatsiya xatosi: {e} — rasmsiz yuboriladi')
-      image_url = None
+    image_url = generate_image(rubric_key, rubric)
+    if not image_url:
+      raise PostSkipped('Rasm yaratilmadi')
+    print(f'✅ [4/5] Rasm tayyor: {image_url[:60]}...')
   else:
     print(f'\n⏭ [3-4/5] Leonardo kaliti yo\'q — rasmsiz yuboriladi')
 
@@ -672,7 +618,7 @@ def post_one(rubric_key, rubric, slot_time, history):
     'slot_time': slot_time,
     'timestamp': datetime.now(timezone.utc).isoformat(),
     'status': 'sent',
-    'attempts': final_attempt,
+    'attempts': attempt + 1,
   }
 
 
@@ -684,16 +630,16 @@ def main():
     raise SystemExit(1)
 
   schedule, _ = gh_get('telegram_bot/schedule.json')
-  if not schedule:
-    schedule = {}
+  if not isinstance(schedule, dict):
+    raise RuntimeError("Jadvalni o'qib bo'lmadi; post yuborilmadi")
 
   if not schedule.get('enabled', True):
     print('Bot o\'chirilgan (enabled: false)'); return
 
   # Tarixni AVVAL yuklash — get_current_slots ga kerak
   history, sha = gh_get('telegram_bot/history.json')
-  if not isinstance(history, list):
-    history = []
+  if not sha or not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+    raise RuntimeError("Tarixni o'qib bo'lmadi; post yuborilmadi")
 
   is_manual = os.environ.get('MANUAL_TRIGGER', 'false').lower() in ('true', '1')
   all_slots = get_current_slots(schedule, history)
@@ -727,7 +673,8 @@ def main():
 
   # Tarixni saqlash
   if posted_count > 0:
-    gh_put('telegram_bot/history.json', history[:300], sha, f'Telegram: {posted_count} ta post yuborildi')
+    if not gh_put('telegram_bot/history.json', history[:300], sha, f'Telegram: {posted_count} ta post yuborildi'):
+      raise RuntimeError('Telegram post yuborildi, lekin GitHub tarixi yangilanmadi')
     print(f'\n🎉 Jami {posted_count} ta post yuborildi!')
   else:
     print('\nYangi post yuborilmadi.')
